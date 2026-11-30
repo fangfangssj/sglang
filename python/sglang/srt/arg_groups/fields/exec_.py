@@ -576,8 +576,10 @@ class ExecMamba(msgspec.Struct):
     mamba_backend: A[
         str,
         Arg(
-            help="Choose the kernel backend for Mamba SSM operations. Default is 'triton'. Options: 'triton' (default), 'flashinfer' (requires FlashInfer with Mamba support).",
-            choices=["triton", "flashinfer"],
+            help="Choose the Mamba SSM backend: 'triton' (default), 'flashinfer' "
+            "(requires FlashInfer with Mamba support), or 'sgl_kernel_npu' "
+            "(requires the Mamba operators on Ascend arch22).",
+            choices=["triton", "flashinfer", "sgl_kernel_npu"],
         ),
     ] = "triton"
     mamba_ssm_dtype: A[
