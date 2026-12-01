@@ -577,8 +577,10 @@ class ExecMamba(msgspec.Struct):
     mamba_backend: A[
         str,
         Arg(
-            help="Choose the kernel backend for Mamba SSM operations. Default is 'triton'. Options: 'triton' (default), 'flashinfer' (requires FlashInfer with Mamba support).",
-            choices=["triton", "flashinfer"],
+            help="Choose the Mamba SSM backend: 'triton' (default), 'flashinfer' "
+            "(requires FlashInfer with Mamba support), or 'sgl_kernel_npu' "
+            "(requires the Mamba operators on Ascend arch22).",
+            choices=["triton", "flashinfer", "sgl_kernel_npu"],
         ),
     ] = "triton"
     mamba_ssm_dtype: A[
@@ -1097,7 +1099,8 @@ class ExecMoe(msgspec.Struct):
         (
             "Configuration for the ascend_ops MoE backend used by the main "
             "model and/or speculative draft as a JSON object, "
-            'for example {"prefill":"alltoallv","decode":"fused_op"}. '
+            'for example {"prefill":"alltoallv","decode":"alltoallv"}. '
+            'Decode "alltoallv" uses eager execution. '
             "Either phase can select fused_op to use MegaMoE."
         ),
     ] = None

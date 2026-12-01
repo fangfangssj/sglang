@@ -13,6 +13,7 @@ from sglang.srt.hardware_backend.npu.moe import standard_dispatch as ascend_disp
 from sglang.srt.hardware_backend.npu.moe.activation import (
     AllGatherActivationWrapper,
     NPUGeluAndMul,
+    NPURelu2,
     NPUSitu,
     NPUSituMXFP8Quant,
     NPUSwiglu,
@@ -33,6 +34,7 @@ from sglang.srt.hardware_backend.npu.moe.routing import (
 )
 from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
     NPUMXFP8MoEMethod,
+    NPUUnquantMoEMethod,
     NPUW4A8Int8MoEMethod,
     NPUW4A8MXFP4MoEMethod,
     NPUW8A8Int8MoEMethod,
@@ -180,6 +182,12 @@ class AscendRunnerCore(MoeRunnerCore):
             and config.swiglu_limit > 0
         ):
             self.activation = NPUSwigluWithLimit(config.swiglu_limit)
+        elif (
+            config.activation == "relu2"
+            and not config.is_gated
+            and isinstance(kernel, NPUUnquantMoEMethod)
+        ):
+            self.activation = NPURelu2()
         elif get_moe_a2a_backend().is_deepep() or get_moe_a2a_backend().is_ascend_ops():
             # DeepEP / Ascend Ops path: the dispatcher hands over tokens grouped
             # by expert, so use a unified kernel that decides quantisation.
@@ -221,6 +229,8 @@ class AscendRunnerCore(MoeRunnerCore):
             # 1. Choose the base activation according to the quant method
             if isinstance(kernel, (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod)):
                 inner = NPUSwigluQuant(swiglu_limit=swiglu_limit)
+            elif config.activation == "relu2" and not config.is_gated:
+                inner = NPURelu2()
             elif config.activation == "situ":
                 # Grouped SiTU (Kimi-K3). need_quant=False: the MXFP4 / BF16
                 # gmm2 requantizes the activations itself, so no quant is

@@ -326,8 +326,9 @@ def validate_flashinfer_megamoe_model(server_args: Any) -> None:
         )
 
 
-def validate_ascend_ops_config(view: Any) -> dict:
-    """Validate and report the configuration for the Ascend Ops backend."""
+def configure_ascend_ops(server_args: Any) -> None:
+    """Validate the Ascend Ops backend and configure supported graph modes."""
+    view = resolving_view(server_args)
     a2a_backend = view.moe_a2a_backend
     draft_a2a_backend = view.speculative_moe_a2a_backend
     main_uses_ascend_ops = a2a_backend == "ascend_ops"
@@ -342,7 +343,7 @@ def validate_ascend_ops_config(view: Any) -> dict:
             f"draft={draft_a2a_backend!r}."
         )
     if not ascend_ops_selected:
-        return {}
+        return
 
     if not get_platform().is_npu:
         raise ValueError(
@@ -367,7 +368,19 @@ def validate_ascend_ops_config(view: Any) -> dict:
         parsed_moe_ascend_ops_config.ll_dispatch_alg,
         parsed_moe_ascend_ops_config.ll_combine_alg,
     )
-    return {}
+    if parsed_moe_ascend_ops_config.decode == "alltoallv":
+        # AllToAllV calculates per-rank split sizes on the host during forward.
+        graph_config = view.cuda_graph_config
+        if any(
+            phase.backend != Backend.DISABLED
+            for phase in (graph_config.decode, graph_config.prefill)
+        ):
+            logger.info("Disabling graph capture for ascend_ops AllToAllV decode.")
+            for phase in (Phase.DECODE, Phase.PREFILL):
+                graph_config = with_phase(graph_config, phase, backend=Backend.DISABLED)
+            declare_resolution(
+                server_args, "configure_ascend_ops", cuda_graph_config=graph_config
+            )
 
 
 def handle_a2a_moe(server_args: Any):
@@ -393,7 +406,7 @@ def handle_a2a_moe(server_args: Any):
     # pipeline (arg_groups/overrides.py: _a2a_fusion_adjustments),
     # invoked here at the legacy write slots.
     run_post_process_pass(server_args, _a2a_fusion_adjustments)
-    run_post_process_pass(server_args, validate_ascend_ops_config)
+    configure_ascend_ops(server_args)
 
     a2a_backend = resolved_view(server_args).moe_a2a_backend
     if cfg.enable_waterfill:

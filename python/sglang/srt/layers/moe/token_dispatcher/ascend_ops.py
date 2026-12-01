@@ -265,15 +265,14 @@ class AscendOpsDispatcher(BaseDispatcher):
             return self._dispatch_fused_op(
                 hidden_states, topk_weights, topk_ids, is_prefill
             )
-        if is_prefill:
-            if self.moe_ascend_ops_config.prefill == "allgather":
-                return self._dispatch_allgather(
-                    hidden_states, topk_weights, topk_ids, self.tp_group
-                )
+        if mode == "allgather":
+            return self._dispatch_allgather(
+                hidden_states, topk_weights, topk_ids, self.tp_group
+            )
+        if mode == "alltoallv":
             return self._dispatch_alltoallv(
                 hidden_states, topk_weights, topk_ids, self.tp_group
             )
-
         return self._dispatch_low_latency(hidden_states, topk_weights, topk_ids)
 
     def combine(self, combine_input: CombineInput) -> torch.Tensor:
@@ -665,7 +664,7 @@ class AscendOpsDispatcher(BaseDispatcher):
         output = output[: sizes[dist.get_rank(group)]].to(state.input_dtype)
         return output
 
-    # Prefill: AllToAllV
+    # AllToAllV
 
     def _alltoall_counts(
         self, topk_ids: torch.Tensor, group

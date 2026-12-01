@@ -43,6 +43,56 @@ def _placement(num_layers=1):
     )
 
 
+class TestNPURelu2(CustomTestCase):
+    def test_preserves_expert_width(self):
+        from sglang.srt.hardware_backend.npu.moe.activation import NPURelu2
+
+        row = torch.tensor([-2, -1, 0, 1, 2, 3, 4], dtype=torch.bfloat16)
+        hidden = row.repeat(2, 48).npu()
+        actual, scale = NPURelu2()._apply_activation(hidden)
+        self.assertEqual(actual.shape, (2, 336))
+        self.assertEqual(actual.dtype, hidden.dtype)
+        self.assertIsNone(scale)
+        expected = torch.tensor([0, 0, 0, 1, 4, 9, 16], dtype=row.dtype)
+        torch.testing.assert_close(actual.cpu(), expected.repeat(2, 48))
+
+
+class TestAscendOpsRouting(CustomTestCase):
+    def test_alltoallv_decode_dispatches_full_topk(self):
+        from sglang.srt.layers.moe.token_dispatcher import ascend_ops
+        from sglang.srt.layers.moe.utils import AscendOpsConfig
+
+        dispatcher = object.__new__(ascend_ops.AscendOpsDispatcher)
+        dispatcher.moe_ascend_ops_config = AscendOpsConfig.from_json_str(
+            '{"prefill":"fused_op","decode":"alltoallv"}'
+        )
+        dispatcher.tp_group = object()
+        hidden = torch.zeros((1, 64), dtype=torch.bfloat16)
+        weights = torch.full((1, 22), 1 / 22)
+        ids = torch.arange(22, dtype=torch.int32).reshape(1, 22)
+
+        with (
+            patch.object(ascend_ops, "get_is_extend_in_batch", return_value=False),
+            patch.object(ascend_ops, "is_in_prefill_graph_scope") as in_prefill_graph,
+            patch.object(dispatcher, "_dispatch_alltoallv") as dispatch_decode,
+            patch.object(dispatcher, "_dispatch_fused_op") as dispatch_prefill,
+        ):
+            in_prefill_graph.return_value = False
+            self.assertIs(
+                dispatcher.dispatch(hidden, (weights, ids, None)),
+                dispatch_decode.return_value,
+            )
+            dispatch_decode.assert_called_once_with(
+                hidden, weights, ids, dispatcher.tp_group
+            )
+            in_prefill_graph.return_value = True
+            self.assertIs(
+                dispatcher.dispatch(hidden, (weights, ids, None)),
+                dispatch_prefill.return_value,
+            )
+            dispatch_prefill.assert_called_once_with(hidden, weights, ids, True)
+
+
 class TestNPURoutingInputs(CustomTestCase):
     def setUp(self):
         super().setUp()
