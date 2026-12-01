@@ -6,7 +6,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from sglang.srt.arg_groups.model_override_base import resolving_view
+from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.arg_groups.overrides import supports_mamba_cache_extra_buffer
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_platform
@@ -16,6 +16,20 @@ logger = logging.getLogger(__name__)
 
 def handle_mamba_backend(server_args: Any):
     cfg = resolving_view(server_args)
+    if (
+        cfg.speculative_algorithm is not None
+        and (cfg.speculative_eagle_topk or 1) > 1
+        and get_platform().is_npu
+    ):
+        from sglang.srt.configs.nemotron_h import NemotronHConfig
+
+        model_config = model_config_of(server_args).hf_config
+        if isinstance(model_config, NemotronHConfig) and model_config.mamba_layer_ids:
+            raise ValueError(
+                "Ascend Nemotron-H Mamba2 speculative verification requires "
+                "a linear draft chain. Set --speculative-eagle-topk 1."
+            )
+
     if cfg.mamba_cache_philox_rounds < 0:
         raise ValueError("--mamba-cache-philox-rounds must be non-negative.")
 

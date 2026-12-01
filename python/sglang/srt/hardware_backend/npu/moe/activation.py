@@ -183,6 +183,11 @@ class NPUSituMXFP8Quant(BaseActivation):
         )
 
 
+class NPURelu2(BaseActivation):
+    def _apply_activation(self, hidden_states: torch.Tensor):
+        return F.relu(hidden_states).square(), None
+
+
 class NPUGeluAndMul(BaseActivation):
     def __init__(self):
         from sglang.srt.layers.activation import GeluAndMul
