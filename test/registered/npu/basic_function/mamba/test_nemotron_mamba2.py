@@ -1,8 +1,9 @@
 """Ascend Mamba2 regressions using Nemotron Super TP=8 rank-local shapes."""
 
 import unittest
+from contextlib import ExitStack
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -39,14 +40,16 @@ class TestAscendNemotronMamba2(unittest.TestCase):
         return self.dispatch._mamba_ssu_backend
 
     def test_packed_ssd_cold_and_warm(self):
-        from sglang.kernels.ops.mamba.triton_ops import mamba_chunk_scan_combined
+        from sgl_kernel_npu.operators import mamba
+
+        from sglang.kernels.ops.mamba.triton_ops import ssd_combined
         from sglang.srt.layers.attention.mamba.mamba2_metadata import Mamba2Metadata
 
         heads, dim, state = 16, 64, 128
         bounds = torch.tensor([0, 59, 151, 197], dtype=torch.int32)
         total = int(bounds[-1])
-        chunk_indices, chunk_offsets = Mamba2Metadata._query_start_loc_to_chunk_indices_offsets(
-            bounds, 128, total
+        chunk_indices, chunk_offsets = (
+            Mamba2Metadata._query_start_loc_to_chunk_indices_offsets(bounds, 128, total)
         )
         inputs = (
             self.rand(1, total, heads, dim),
@@ -71,22 +74,71 @@ class TestAscendNemotronMamba2(unittest.TestCase):
             state_dtype=torch.float32,
         )
 
-        def run(initial):
-            out = torch.empty_like(inputs[0])
-            _, final, tracked = mamba_chunk_scan_combined(
-                *inputs, initial_states=initial, out=out, **options
-            )
-            return tuple(value.cpu() for value in (out, final, tracked))
+        x, dt, a, b, c = (
+            t.float().cpu()[0] if t.ndim > 1 else t.cpu() for t in inputs[:-1]
+        )
+        dt = torch.nn.functional.softplus(dt)
+        starts = bounds.tolist()
+        tracking_ends = options["track_end_locs"].cpu().tolist()
 
+        def reference(initial):
+            out = torch.empty_like(x)
+            final = []
+            tracked = []
+            for row, (start, end) in enumerate(zip(starts, starts[1:])):
+                current = (
+                    torch.zeros(heads, dim, state) if initial is None else initial[row]
+                )
+                for token in range(start, end):
+                    decay = (dt[token] * a).exp()
+                    update = x[token] * dt[token, :, None]
+                    current = (
+                        current * decay[:, None, None] + update[:, :, None] * b[token]
+                    )
+                    out[token] = (current * c[token]).sum(-1)
+                    if token + 1 == tracking_ends[row]:
+                        tracked.append(current)
+                final.append(current)
+            return out[None].bfloat16(), torch.stack(final), torch.stack(tracked)[None]
+
+        operators = {
+            "ssd_chunk_cumsum_fwd": "_chunk_cumsum_fwd",
+            "ssd_chunk_state_fwd": "_chunk_state_fwd",
+            "ssd_state_passing_fwd": "_state_passing_fwd",
+            "ssd_bmm_chunk_fwd": "_bmm_chunk_fwd",
+            "ssd_chunk_scan_fwd": "_chunk_scan_fwd",
+            "ssd_chunk_state_varlen": "chunk_state_varlen",
+        }
         for warm in (False, True):
             with self.subTest(warm=warm):
-                initial = self.rand(3, heads, dim, state, dtype=torch.float32) if warm else None
-                self.select_backend("triton")
-                expected = run(initial)
-                backend = self.select_backend("sgl_kernel_npu")
-                backend.ssd_kernels = tuple(Mock(wraps=op) for op in backend.ssd_kernels)
-                actual = run(initial)
-                self.assertEqual(tuple(op.call_count for op in backend.ssd_kernels), (1, 1, 2))
+                initial = (
+                    self.rand(3, heads, dim, state, dtype=torch.float32)
+                    if warm
+                    else None
+                )
+                out = torch.empty_like(inputs[0])
+                with ExitStack() as patches:
+                    calls = {}
+                    for npu_op, legacy_op in operators.items():
+                        calls[npu_op] = patches.enter_context(
+                            patch.object(mamba, npu_op, wraps=getattr(mamba, npu_op))
+                        )
+                        patches.enter_context(
+                            patch.object(
+                                ssd_combined,
+                                legacy_op,
+                                side_effect=AssertionError(legacy_op),
+                            )
+                        )
+                    _, final, tracked = ssd_combined.mamba_chunk_scan_combined(
+                        *inputs, initial_states=initial, out=out, **options
+                    )
+                for op, mock in calls.items():
+                    self.assertEqual(
+                        mock.call_count, 2 if op == "ssd_chunk_state_varlen" else 1, op
+                    )
+                actual = tuple(t.cpu() for t in (out, final, tracked))
+                expected = reference(initial.cpu() if warm else None)
                 torch.testing.assert_close(actual, expected, atol=5e-3, rtol=1e-2)
 
     def test_linear_ssu_verify_and_commit(self):
@@ -103,8 +155,11 @@ class TestAscendNemotronMamba2(unittest.TestCase):
         steps = torch.tensor([0, 1, draft - 1], dtype=torch.int32).npu()
         before = self.rand(4, heads, dim, state, dtype=torch.float32)
         temporal = before.clone()
-        snapshots = torch.empty((batch, draft, heads, dim, state), device="npu")
-        backend = self.select_backend("sgl_kernel_npu")
+        snapshots = torch.empty(
+            (batch * 2, draft + 1, heads, dim, state), device="npu"
+        )[::2]
+        backend = self.select_backend("triton")
+        self.assertEqual(backend.name, "sgl_kernel_npu")
         backend._npu_kernel = Mock(wraps=backend._npu_kernel)
         x = self.rand(batch, draft, heads, dim)
         dt = self.rand(batch, draft, heads, 1, dtype=torch.float32).expand_as(x)
@@ -128,6 +183,7 @@ class TestAscendNemotronMamba2(unittest.TestCase):
             cache_steps=draft,
         )
         backend._npu_kernel.assert_called_once()
+        self.assertEqual(backend._npu_kernel.call_args.kwargs["cache_steps"], draft + 1)
         torch.testing.assert_close(temporal.cpu(), before.cpu(), atol=0, rtol=0)
         self.assertTrue(torch.isfinite(out.cpu()).all().item())
 
@@ -135,19 +191,31 @@ class TestAscendNemotronMamba2(unittest.TestCase):
         initial_conv = conv.cpu().clone()
         draft_input = self.rand(batch, draft, channels)
         AscendMamba2AttnBackend.verify_causal_conv(
-            from_context, draft_input.flatten(0, 1), conv, self.rand(channels, history + 1),
-            None, "silu",
+            from_context,
+            draft_input.flatten(0, 1),
+            conv,
+            self.rand(channels, history + 1),
+            None,
+            "silu",
             SimpleNamespace(
-                mamba_cache_indices=slots, num_decodes=batch, draft_token_num=draft,
-                query_start_loc=torch.arange(0, (batch + 1) * draft, draft, dtype=torch.int32).npu(),
+                mamba_cache_indices=slots,
+                num_decodes=batch,
+                draft_token_num=draft,
+                query_start_loc=torch.arange(
+                    0, (batch + 1) * draft, draft, dtype=torch.int32
+                ).npu(),
             ),
         )
         cache = SimpleNamespace(
-            conv=[conv[None]], temporal=temporal[None], intermediate_ssm=snapshots[None]
+            conv=[conv[None]],
+            temporal=temporal[None],
+            intermediate_ssm=snapshots[:, :draft][None],
         )
         hybrid = SimpleNamespace(
             linear_attn_backend=SimpleNamespace(
-                state_pool=SimpleNamespace(get_speculative_mamba2_params_all_layers=lambda: cache)
+                state_pool=SimpleNamespace(
+                    get_speculative_mamba2_params_all_layers=lambda: cache
+                )
             )
         )
         AscendHybridLinearAttnBackend.update_mamba_state_after_mtp_verify(
@@ -157,7 +225,11 @@ class TestAscendNemotronMamba2(unittest.TestCase):
         expected_conv = initial_conv
         for row, (slot, length) in enumerate(zip(slots.cpu().tolist(), committed)):
             expected_state[slot] = snapshots[row, length - 1].cpu()
-            sequence = torch.cat((initial_conv[slot, -history:], draft_input[row, :length].cpu()))
+            sequence = torch.cat(
+                (initial_conv[slot, -history:], draft_input[row, :length].cpu())
+            )
             expected_conv[slot, -history:] = sequence[-history:]
         torch.testing.assert_close(temporal.cpu(), expected_state, atol=0, rtol=0)
-        torch.testing.assert_close(conv.cpu()[:, -history:], expected_conv[:, -history:], atol=0, rtol=0)
+        torch.testing.assert_close(
+            conv.cpu()[:, -history:], expected_conv[:, -history:], atol=0, rtol=0
+        )

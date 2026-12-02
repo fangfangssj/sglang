@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
+from functools import cached_property
 from typing import TYPE_CHECKING
 
 import torch
@@ -108,8 +109,8 @@ class TritonSSUBackend(MambaSSUBackend):
         )
 
 
-class SGLKernelNPUSSUBackend(TritonSSUBackend):
-    """Ascend Mamba kernels with SGLang Triton support for tree drafts."""
+class SGLKernelNPUSSUBackend(MambaSSUBackend):
+    """Selective state update provided by sgl-kernel-npu."""
 
     def __init__(
         self,
@@ -117,54 +118,26 @@ class SGLKernelNPUSSUBackend(TritonSSUBackend):
         enable_stochastic_rounding: bool = False,
         cache_philox_rounds: int = 0,
     ) -> None:
-        from sgl_kernel_npu.operators.mamba import (
-            selective_state_update,
-            ssd_chunk_scan_fwd,
-            ssd_chunk_state_fwd,
-            ssd_chunk_state_varlen,
-        )
-        from sgl_kernel_npu.operators.utils.registry import (
-            UnsupportedGenerationError,
-            get_impl,
-        )
-
         if enable_stochastic_rounding:
             raise ValueError("sgl_kernel_npu does not support stochastic rounding")
 
-        self._npu_kernel = selective_state_update
-        self.ssd_kernels = (
-            ssd_chunk_state_fwd,
-            ssd_chunk_scan_fwd,
-            ssd_chunk_state_varlen,
-        )
-        try:
-            for operator in (self._npu_kernel, *self.ssd_kernels):
-                get_impl(operator, "auto")
-        except UnsupportedGenerationError as exc:
-            raise ValueError(
-                f"Mamba backend 'sgl_kernel_npu' is unavailable on this NPU: {exc}"
-            ) from exc
+    @cached_property
+    def _npu_kernel(self):
+        # The scheduler also initializes this backend for models without SSU.
+        from sgl_kernel_npu.operators.mamba import selective_state_update
 
-        super().__init__(cache_philox_rounds=cache_philox_rounds)
+        return selective_state_update
 
     @property
     def name(self) -> str:
         return "sgl_kernel_npu"
 
     def __call__(self, state, x, dt, A, B, C, **kwargs) -> None:
-        pool = kwargs.get("intermediate_states_buffer")
-        if (
-            x.device.type != "npu"
-            or kwargs.get("out") is None
-            or kwargs.get("retrieve_parent_token") is not None
-            or (pool is not None and not pool.is_contiguous())
-        ):
-            super().__call__(state, x, dt, A, B, C, **kwargs)
-            return
-
-        if pool is not None:
-            # SGLang passes the active draft length; the NPU API takes the pool capacity.
+        if (pool := kwargs.get("intermediate_states_buffer")) is not None:
+            # The NPU API takes the snapshot pool's capacity.
             kwargs["cache_steps"] = pool.shape[1]
+        if kwargs.get("retrieve_parent_token") is not None:
+            kwargs["impl"] = "torch_native"
         self._npu_kernel(state, x, dt, A, B, C, **kwargs)
 
 
@@ -265,7 +238,11 @@ def initialize_mamba_selective_state_update_backend(server_args: ServerArgs) -> 
     global _mamba_ssu_backend
 
     requested = server_args.mamba_backend or "triton"
-    if requested == "sgl_kernel_npu" and str(server_args.device).split(":")[0] != "npu":
+    if str(server_args.device).split(":")[0] == "npu":
+        if requested not in ("triton", "sgl_kernel_npu"):
+            raise ValueError("Ascend Mamba requires the 'sgl_kernel_npu' backend")
+        requested = "sgl_kernel_npu"
+    elif requested == "sgl_kernel_npu":
         raise ValueError("Mamba backend 'sgl_kernel_npu' requires an Ascend NPU")
 
     backend_cls = _BACKEND_REGISTRY.get(requested)
@@ -293,12 +270,6 @@ def initialize_mamba_selective_state_update_backend(server_args: ServerArgs) -> 
         "Mamba selective_state_update backend initialized: %s",
         _mamba_ssu_backend.name,
     )
-
-
-def get_sgl_kernel_npu_ssd_kernels():
-    if isinstance(_mamba_ssu_backend, SGLKernelNPUSSUBackend):
-        return _mamba_ssu_backend.ssd_kernels
-    return None
 
 
 def selective_state_update(

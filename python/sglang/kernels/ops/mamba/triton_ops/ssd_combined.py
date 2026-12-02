@@ -17,7 +17,6 @@ from .ssd_bmm import _bmm_chunk_fwd
 from .ssd_chunk_scan import _chunk_scan_fwd
 from .ssd_chunk_state import _chunk_cumsum_fwd, _chunk_state_fwd, chunk_state_varlen
 from .ssd_state_passing import _state_passing_fwd
-from .ssu_dispatch import get_sgl_kernel_npu_ssd_kernels
 
 TRITON_22 = version.parse(triton.__version__) >= version.parse("2.2.0")
 
@@ -116,27 +115,24 @@ def _mamba_chunk_scan_combined_fwd(
                 dstate,
             )
 
-    chunk_state_fwd, chunk_scan_fwd, varlen_fwd = (
-        _chunk_state_fwd,
-        _chunk_scan_fwd,
-        chunk_state_varlen,
-    )
     scan_kwargs = {}
-    if (
-        x.device.type == "npu"
-        and batch == 1
-        and cu_seqlens is not None
-        and seq_idx is not None
-        and out is not None
-        and (
-            initial_states is None
-            or (chunk_indices is not None and chunk_offsets is not None)
-        )
-    ):
-        npu_kernels = get_sgl_kernel_npu_ssd_kernels()
-        if npu_kernels is not None:
-            chunk_state_fwd, chunk_scan_fwd, varlen_fwd = npu_kernels
-            scan_kwargs["cu_seqlens"] = cu_seqlens
+    if x.device.type == "npu":
+        from sgl_kernel_npu.operators import mamba
+
+        bmm_chunk_fwd = mamba.ssd_bmm_chunk_fwd
+        chunk_cumsum_fwd = mamba.ssd_chunk_cumsum_fwd
+        chunk_scan_fwd = mamba.ssd_chunk_scan_fwd
+        chunk_state_fwd = mamba.ssd_chunk_state_fwd
+        varlen_fwd = mamba.ssd_chunk_state_varlen
+        state_passing_fwd = mamba.ssd_state_passing_fwd
+        scan_kwargs["cu_seqlens"] = cu_seqlens
+    else:
+        bmm_chunk_fwd = _bmm_chunk_fwd
+        chunk_cumsum_fwd = _chunk_cumsum_fwd
+        chunk_scan_fwd = _chunk_scan_fwd
+        chunk_state_fwd = _chunk_state_fwd
+        varlen_fwd = chunk_state_varlen
+        state_passing_fwd = _state_passing_fwd
 
     # This function executes 5 sub-functions for computing mamba
     # - a good resource is the blog https://goombalab.github.io/blog/2024/mamba2-part3-algorithm/
@@ -149,7 +145,7 @@ def _mamba_chunk_scan_combined_fwd(
 
     # 1. Compute chunked cumsum of A * dt
     # - here dt may go through a softplus activation
-    dA_cumsum, dt = _chunk_cumsum_fwd(
+    dA_cumsum, dt = chunk_cumsum_fwd(
         dt, A, chunk_size, dt_bias=dt_bias, dt_softplus=dt_softplus, dt_limit=dt_limit
     )
 
@@ -168,7 +164,7 @@ def _mamba_chunk_scan_combined_fwd(
     # - this will ensure that states will be updated with the rightmost flushed seq_idx
     #   of the previous chunk. This implies that the first chunk of states is either 0
     #   or equal to init_states of the first example.
-    states, final_states = _state_passing_fwd(
+    states, final_states = state_passing_fwd(
         rearrange(states, "... p n -> ... (p n)"),
         dA_cumsum,
         initial_states=(
@@ -187,7 +183,7 @@ def _mamba_chunk_scan_combined_fwd(
     )
 
     # 4. Compute batched matrix multiply for C_j^T B_i terms
-    CB = _bmm_chunk_fwd(C, B, chunk_size, seq_idx=seq_idx, output_dtype=torch.float32)
+    CB = bmm_chunk_fwd(C, B, chunk_size, seq_idx=seq_idx, output_dtype=torch.float32)
 
     # 5. Scan and compute the diagonal blocks, taking into
     #    account past causal states.
