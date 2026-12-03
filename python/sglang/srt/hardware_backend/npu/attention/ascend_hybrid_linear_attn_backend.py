@@ -4,6 +4,7 @@ from typing import Optional, Union
 import torch
 import triton
 from sgl_kernel_npu.operators.mamba import (
+    causal_conv1d,
     conv_state_rollback,
     move_intermediate_cache,
 )
@@ -271,13 +272,15 @@ class AscendMamba2AttnBackend(Mamba2AttnBackend, AscendMambaAttnBackendBase):
         activation: str,
         metadata: Mamba2Metadata,
     ) -> torch.Tensor:
-        if self.topk > 1:
-            raise NotImplementedError("Ascend Mamba2 verify requires a linear draft chain")
+        if metadata.retrieve_parent_token is not None:
+            raise NotImplementedError(
+                "Ascend causal convolution cannot consume tree parent indices"
+            )
         if activation not in ("silu", "swish", None):
             raise NotImplementedError(f"Unsupported Ascend Mamba2 activation: {activation}")
         cache_indices = metadata.mamba_cache_indices[: metadata.num_decodes]
         num_accepted_tokens = torch.full_like(cache_indices, metadata.draft_token_num)
-        return torch.ops.npu.causal_conv1d(
+        return causal_conv1d(
             x.contiguous(),
             weight.transpose(0, 1).contiguous(),
             conv_states=conv_state,

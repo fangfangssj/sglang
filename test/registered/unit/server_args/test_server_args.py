@@ -1592,48 +1592,6 @@ class TestMultimodalFeatureTransport(CustomTestCase):
             handle_multimodal_feature_transport(server_args)
 
 
-class TestAscendMamba2DraftValidation(unittest.TestCase):
-    def test_linear_draft_requirement(self):
-        from types import SimpleNamespace
-        from unittest.mock import patch
-
-        from sglang.srt.configs.nemotron_h import NemotronHConfig
-
-        for platform, pattern, algorithm, topk, raises in (
-            (True, "M", "EAGLE", 1, False),
-            (True, "M", "EAGLE", 2, True),
-            (True, "M", None, 2, False),
-            (True, "*", "EAGLE", 2, False),
-            (True, None, "EAGLE", 2, False),
-            (False, "M", "EAGLE", 2, False),
-        ):
-            with self.subTest(npu=platform, pattern=pattern, topk=topk):
-                args = ServerArgs(
-                    model_path="dummy",
-                    speculative_algorithm=algorithm,
-                    speculative_eagle_topk=topk,
-                )
-                config = (
-                    NemotronHConfig(
-                        num_hidden_layers=1, hybrid_override_pattern=pattern
-                    )
-                    if pattern
-                    else SimpleNamespace()
-                )
-                with (
-                    override_platform(is_npu=platform),
-                    patch(
-                        "sglang.srt.arg_groups.mamba_hook.model_config_of",
-                        return_value=SimpleNamespace(hf_config=config),
-                    ),
-                ):
-                    if raises:
-                        with self.assertRaisesRegex(ValueError, "--speculative-eagle-topk 1"):
-                            handle_mamba_backend(args)
-                    else:
-                        handle_mamba_backend(args)
-
-
 class TestMambaCacheStochasticRounding(unittest.TestCase):
     def test_rejects_fp32_ssm_cache(self):
         server_args = ServerArgs(

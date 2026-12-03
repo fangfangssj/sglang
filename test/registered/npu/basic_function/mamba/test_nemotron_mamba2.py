@@ -148,7 +148,7 @@ class TestAscendNemotronMamba2(unittest.TestCase):
         )
 
         batch, heads, dim, state, draft, history = 3, 16, 64, 128, 4, 3
-        from_context = SimpleNamespace(topk=1, pad_slot_id=-1)
+        from_context = SimpleNamespace(pad_slot_id=-1)
         channels = heads * dim + 2 * state
         slots = torch.tensor([3, 1, 2], dtype=torch.int32).npu()
         committed = (1, 2, draft)  # Mandatory target token plus 0, 1, or 3 drafts.
@@ -201,6 +201,7 @@ class TestAscendNemotronMamba2(unittest.TestCase):
                 mamba_cache_indices=slots,
                 num_decodes=batch,
                 draft_token_num=draft,
+                retrieve_parent_token=None,
                 query_start_loc=torch.arange(
                     0, (batch + 1) * draft, draft, dtype=torch.int32
                 ).npu(),

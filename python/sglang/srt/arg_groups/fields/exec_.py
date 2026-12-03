@@ -589,7 +589,7 @@ class ExecMamba(msgspec.Struct):
         str,
         Arg(
             help="Choose the Mamba SSM backend. CUDA defaults to 'triton' and also "
-            "supports 'flashinfer'. Ascend arch22 uses 'sgl_kernel_npu' "
+            "supports 'flashinfer'. Ascend uses 'sgl_kernel_npu' "
             "and accepts 'triton' as a compatibility alias.",
             choices=["triton", "flashinfer", "sgl_kernel_npu"],
         ),
