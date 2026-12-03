@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from functools import cached_property
+from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
@@ -109,38 +109,6 @@ class TritonSSUBackend(MambaSSUBackend):
         )
 
 
-class SGLKernelNPUSSUBackend(MambaSSUBackend):
-    """Selective state update provided by sgl-kernel-npu."""
-
-    def __init__(
-        self,
-        *,
-        enable_stochastic_rounding: bool = False,
-        cache_philox_rounds: int = 0,
-    ) -> None:
-        if enable_stochastic_rounding:
-            raise ValueError("sgl_kernel_npu does not support stochastic rounding")
-
-    @cached_property
-    def _npu_kernel(self):
-        # The scheduler also initializes this backend for models without SSU.
-        from sgl_kernel_npu.operators.mamba import selective_state_update
-
-        return selective_state_update
-
-    @property
-    def name(self) -> str:
-        return "sgl_kernel_npu"
-
-    def __call__(self, state, x, dt, A, B, C, **kwargs) -> None:
-        if (pool := kwargs.get("intermediate_states_buffer")) is not None:
-            # The NPU API takes the snapshot pool's capacity.
-            kwargs["cache_steps"] = pool.shape[1]
-        if kwargs.get("retrieve_parent_token") is not None:
-            kwargs["impl"] = "torch_native"
-        self._npu_kernel(state, x, dt, A, B, C, **kwargs)
-
-
 class FlashInferSSUBackend(MambaSSUBackend):
     """FlashInfer-based selective-state-update backend."""
 
@@ -218,7 +186,6 @@ class FlashInferSSUBackend(MambaSSUBackend):
 _BACKEND_REGISTRY: dict[str, type[MambaSSUBackend]] = {
     "triton": TritonSSUBackend,
     "flashinfer": FlashInferSSUBackend,
-    "sgl_kernel_npu": SGLKernelNPUSSUBackend,
 }
 
 _mamba_ssu_backend: MambaSSUBackend | None = None
@@ -241,8 +208,12 @@ def initialize_mamba_selective_state_update_backend(server_args: ServerArgs) -> 
     if str(server_args.device).split(":")[0] == "npu":
         if requested not in ("triton", "sgl_kernel_npu"):
             raise ValueError("Ascend Mamba requires the 'sgl_kernel_npu' backend")
-        requested = "sgl_kernel_npu"
-    elif requested == "sgl_kernel_npu":
+        if server_args.enable_mamba_cache_stochastic_rounding:
+            raise ValueError("sgl_kernel_npu does not support stochastic rounding")
+        _mamba_ssu_backend = None
+        logger.debug("Mamba selective_state_update backend: sgl_kernel_npu")
+        return
+    if requested == "sgl_kernel_npu":
         raise ValueError("Mamba backend 'sgl_kernel_npu' requires an Ascend NPU")
 
     backend_cls = _BACKEND_REGISTRY.get(requested)
@@ -295,8 +266,7 @@ def selective_state_update(
     """Dispatch selective-state-update to the configured backend.
 
     This function provides a unified interface regardless of the underlying
-    backend. Backend-specific argument adaptation is handled inside each
-    :class:`MambaSSUBackend` subclass.
+    backend. Ascend tensors use the public sgl-kernel-npu operator.
 
     Args:
         state: SSM state tensor (batch, nheads, dim, dstate)
@@ -318,12 +288,22 @@ def selective_state_update(
         intermediate_state_indices: (batch,) tensor of indices for intermediate_states_buffer operations.
             If provided, uses these indices instead of state_batch_indices for the buffer.
     """
-    assert _mamba_ssu_backend is not None, (
-        "Mamba selective_state_update backend not initialized. "
-        "Call initialize_mamba_selective_state_update_backend() first."
-    )
+    if x.device.type == "npu":
+        from sgl_kernel_npu.operators.mamba import selective_state_update as backend
 
-    _mamba_ssu_backend(
+        if intermediate_states_buffer is not None:
+            # The NPU API takes the snapshot pool's capacity.
+            cache_steps = intermediate_states_buffer.shape[1]
+        if retrieve_parent_token is not None:
+            backend = partial(backend, impl="torch_native")
+    else:
+        backend = _mamba_ssu_backend
+        assert backend is not None, (
+            "Mamba selective_state_update backend not initialized. "
+            "Call initialize_mamba_selective_state_update_backend() first."
+        )
+
+    backend(
         state,
         x,
         dt,

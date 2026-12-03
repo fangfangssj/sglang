@@ -3,7 +3,7 @@
 import unittest
 from contextlib import ExitStack
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import torch
 
@@ -28,7 +28,7 @@ class TestAscendNemotronMamba2(unittest.TestCase):
     def rand(self, *shape, dtype=torch.bfloat16):
         return (torch.randn(shape, generator=self.generator) * 0.2).to(dtype).npu()
 
-    def select_backend(self, name):
+    def initialize_backend(self, name):
         self.dispatch.initialize_mamba_selective_state_update_backend(
             SimpleNamespace(
                 mamba_backend=name,
@@ -37,7 +37,6 @@ class TestAscendNemotronMamba2(unittest.TestCase):
                 mamba_cache_philox_rounds=0,
             )
         )
-        return self.dispatch._mamba_ssu_backend
 
     def test_packed_ssd_cold_and_warm(self):
         from sgl_kernel_npu.operators import mamba
@@ -137,11 +136,16 @@ class TestAscendNemotronMamba2(unittest.TestCase):
                     self.assertEqual(
                         mock.call_count, 2 if op == "ssd_chunk_state_varlen" else 1, op
                     )
+                self.assertNotIn(
+                    "cu_seqlens", calls["ssd_chunk_scan_fwd"].call_args.kwargs
+                )
                 actual = tuple(t.cpu() for t in (out, final, tracked))
                 expected = reference(initial.cpu() if warm else None)
                 torch.testing.assert_close(actual, expected, atol=5e-3, rtol=1e-2)
 
     def test_linear_ssu_verify_and_commit(self):
+        from sgl_kernel_npu.operators import mamba
+
         from sglang.srt.hardware_backend.npu.attention.ascend_hybrid_linear_attn_backend import (
             AscendHybridLinearAttnBackend,
             AscendMamba2AttnBackend,
@@ -158,32 +162,33 @@ class TestAscendNemotronMamba2(unittest.TestCase):
         snapshots = torch.empty(
             (batch * 2, draft + 1, heads, dim, state), device="npu"
         )[::2]
-        backend = self.select_backend("triton")
-        self.assertEqual(backend.name, "sgl_kernel_npu")
-        backend._npu_kernel = Mock(wraps=backend._npu_kernel)
+        self.initialize_backend("triton")
         x = self.rand(batch, draft, heads, dim)
         dt = self.rand(batch, draft, heads, 1, dtype=torch.float32).expand_as(x)
         a = -self.rand(heads, 1, 1, dtype=torch.float32).abs().expand(heads, dim, state)
         b = self.rand(batch, draft, 1, state)
         c = self.rand(batch, draft, 1, state)
         out = torch.empty_like(x)
-        self.dispatch.selective_state_update(
-            temporal,
-            x,
-            dt,
-            a,
-            b,
-            c,
-            dt_softplus=True,
-            state_batch_indices=slots,
-            out=out,
-            disable_state_update=True,
-            intermediate_states_buffer=snapshots,
-            intermediate_state_indices=torch.arange(batch, dtype=torch.int32).npu(),
-            cache_steps=draft,
-        )
-        backend._npu_kernel.assert_called_once()
-        self.assertEqual(backend._npu_kernel.call_args.kwargs["cache_steps"], draft + 1)
+        with patch.object(
+            mamba, "selective_state_update", wraps=mamba.selective_state_update
+        ) as ssu:
+            self.dispatch.selective_state_update(
+                temporal,
+                x,
+                dt,
+                a,
+                b,
+                c,
+                dt_softplus=True,
+                state_batch_indices=slots,
+                out=out,
+                disable_state_update=True,
+                intermediate_states_buffer=snapshots,
+                intermediate_state_indices=torch.arange(batch, dtype=torch.int32).npu(),
+                cache_steps=draft,
+            )
+        ssu.assert_called_once()
+        self.assertEqual(ssu.call_args.kwargs["cache_steps"], draft + 1)
         torch.testing.assert_close(temporal.cpu(), before.cpu(), atol=0, rtol=0)
         self.assertTrue(torch.isfinite(out.cpu()).all().item())
 

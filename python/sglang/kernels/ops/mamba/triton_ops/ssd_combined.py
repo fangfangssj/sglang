@@ -115,7 +115,6 @@ def _mamba_chunk_scan_combined_fwd(
                 dstate,
             )
 
-    scan_kwargs = {}
     if x.device.type == "npu":
         from sgl_kernel_npu.operators import mamba
 
@@ -125,7 +124,6 @@ def _mamba_chunk_scan_combined_fwd(
         chunk_state_fwd = mamba.ssd_chunk_state_fwd
         varlen_fwd = mamba.ssd_chunk_state_varlen
         state_passing_fwd = mamba.ssd_state_passing_fwd
-        scan_kwargs["cu_seqlens"] = cu_seqlens
     else:
         bmm_chunk_fwd = _bmm_chunk_fwd
         chunk_cumsum_fwd = _chunk_cumsum_fwd
@@ -209,7 +207,6 @@ def _mamba_chunk_scan_combined_fwd(
         chunk_offsets=chunk_offsets,
         initial_states=initial_states,
         out=out,
-        **scan_kwargs,
     )
     if cu_seqlens is None:
         return out_x, dt, dA_cumsum, states, final_states
