@@ -108,6 +108,8 @@ class TestAscendNemotronMamba2(unittest.TestCase):
             "ssd_chunk_scan_fwd": "_chunk_scan_fwd",
             "ssd_chunk_state_varlen": "chunk_state_varlen",
         }
+        for npu_op, bound_op in operators.items():
+            self.assertIs(getattr(ssd_combined, bound_op), getattr(mamba, npu_op))
         for warm in (False, True):
             with self.subTest(warm=warm):
                 initial = (
@@ -118,15 +120,10 @@ class TestAscendNemotronMamba2(unittest.TestCase):
                 out = torch.empty_like(inputs[0])
                 with ExitStack() as patches:
                     calls = {}
-                    for npu_op, legacy_op in operators.items():
+                    for npu_op, bound_op in operators.items():
                         calls[npu_op] = patches.enter_context(
-                            patch.object(mamba, npu_op, wraps=getattr(mamba, npu_op))
-                        )
-                        patches.enter_context(
                             patch.object(
-                                ssd_combined,
-                                legacy_op,
-                                side_effect=AssertionError(legacy_op),
+                                ssd_combined, bound_op, wraps=getattr(mamba, npu_op)
                             )
                         )
                     _, final, tracked = ssd_combined.mamba_chunk_scan_combined(
@@ -159,10 +156,10 @@ class TestAscendNemotronMamba2(unittest.TestCase):
         steps = torch.tensor([0, 1, draft - 1], dtype=torch.int32).npu()
         before = self.rand(4, heads, dim, state, dtype=torch.float32)
         temporal = before.clone()
-        snapshots = torch.empty(
-            (batch * 2, draft + 1, heads, dim, state), device="npu"
-        )[::2]
-        self.initialize_backend("triton")
+        snapshot_storage = torch.full(
+            (batch * 2, draft + 1, heads, dim, state), float("nan"), device="npu"
+        )
+        snapshots = snapshot_storage[::2]
         x = self.rand(batch, draft, heads, dim)
         dt = self.rand(batch, draft, heads, 1, dtype=torch.float32).expand_as(x)
         a = -self.rand(heads, 1, 1, dtype=torch.float32).abs().expand(heads, dim, state)
@@ -172,6 +169,10 @@ class TestAscendNemotronMamba2(unittest.TestCase):
         with patch.object(
             mamba, "selective_state_update", wraps=mamba.selective_state_update
         ) as ssu:
+            self.initialize_backend("triton")
+            self.assertIsInstance(
+                self.dispatch._mamba_ssu_backend, self.dispatch.SGLKernelNPUSSUBackend
+            )
             self.dispatch.selective_state_update(
                 temporal,
                 x,
@@ -189,6 +190,9 @@ class TestAscendNemotronMamba2(unittest.TestCase):
             )
         ssu.assert_called_once()
         self.assertEqual(ssu.call_args.kwargs["cache_steps"], draft + 1)
+        self.assertTrue(torch.isfinite(snapshots[:, :draft].cpu()).all().item())
+        self.assertTrue(torch.isnan(snapshots[:, draft:].cpu()).all().item())
+        self.assertTrue(torch.isnan(snapshot_storage[1::2].cpu()).all().item())
         torch.testing.assert_close(temporal.cpu(), before.cpu(), atol=0, rtol=0)
         self.assertTrue(torch.isfinite(out.cpu()).all().item())
 

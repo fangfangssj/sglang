@@ -13,10 +13,22 @@ import triton
 from einops import rearrange
 from packaging import version
 
-from .ssd_bmm import _bmm_chunk_fwd
-from .ssd_chunk_scan import _chunk_scan_fwd
-from .ssd_chunk_state import _chunk_cumsum_fwd, _chunk_state_fwd, chunk_state_varlen
-from .ssd_state_passing import _state_passing_fwd
+from sglang.srt.utils.device import is_npu
+
+if is_npu():
+    from sgl_kernel_npu.operators.mamba import (
+        ssd_bmm_chunk_fwd as _bmm_chunk_fwd,
+        ssd_chunk_cumsum_fwd as _chunk_cumsum_fwd,
+        ssd_chunk_scan_fwd as _chunk_scan_fwd,
+        ssd_chunk_state_fwd as _chunk_state_fwd,
+        ssd_chunk_state_varlen as chunk_state_varlen,
+        ssd_state_passing_fwd as _state_passing_fwd,
+    )
+else:
+    from .ssd_bmm import _bmm_chunk_fwd
+    from .ssd_chunk_scan import _chunk_scan_fwd
+    from .ssd_chunk_state import _chunk_cumsum_fwd, _chunk_state_fwd, chunk_state_varlen
+    from .ssd_state_passing import _state_passing_fwd
 
 TRITON_22 = version.parse(triton.__version__) >= version.parse("2.2.0")
 
@@ -35,15 +47,13 @@ def _track_states_at(
     initial_states,
     track_seq_idx,
     track_end_locs,
-    *,
-    varlen_fwd,
 ):
     starts = cu_seqlens[track_seq_idx]
     ends = track_end_locs.to(device=starts.device, dtype=starts.dtype)
     bounds = torch.stack([starts, ends], dim=1).flatten().contiguous()
     if initial_states is not None:
         initial_states = initial_states[track_seq_idx].repeat_interleave(2, dim=0)[:-1]
-    return varlen_fwd(
+    return chunk_state_varlen(
         B.squeeze(0),
         x.squeeze(0),
         dt.squeeze(0),
@@ -115,23 +125,6 @@ def _mamba_chunk_scan_combined_fwd(
                 dstate,
             )
 
-    if x.device.type == "npu":
-        from sgl_kernel_npu.operators import mamba
-
-        bmm_chunk_fwd = mamba.ssd_bmm_chunk_fwd
-        chunk_cumsum_fwd = mamba.ssd_chunk_cumsum_fwd
-        chunk_scan_fwd = mamba.ssd_chunk_scan_fwd
-        chunk_state_fwd = mamba.ssd_chunk_state_fwd
-        varlen_fwd = mamba.ssd_chunk_state_varlen
-        state_passing_fwd = mamba.ssd_state_passing_fwd
-    else:
-        bmm_chunk_fwd = _bmm_chunk_fwd
-        chunk_cumsum_fwd = _chunk_cumsum_fwd
-        chunk_scan_fwd = _chunk_scan_fwd
-        chunk_state_fwd = _chunk_state_fwd
-        varlen_fwd = chunk_state_varlen
-        state_passing_fwd = _state_passing_fwd
-
     # This function executes 5 sub-functions for computing mamba
     # - a good resource is the blog https://goombalab.github.io/blog/2024/mamba2-part3-algorithm/
     #   which has a minimal implementation to understand the below operations
@@ -143,13 +136,13 @@ def _mamba_chunk_scan_combined_fwd(
 
     # 1. Compute chunked cumsum of A * dt
     # - here dt may go through a softplus activation
-    dA_cumsum, dt = chunk_cumsum_fwd(
+    dA_cumsum, dt = _chunk_cumsum_fwd(
         dt, A, chunk_size, dt_bias=dt_bias, dt_softplus=dt_softplus, dt_limit=dt_limit
     )
 
     # 2. Compute the state for each intra-chunk
     # (right term of low-rank factorization of off-diagonal blocks; B terms)
-    states = chunk_state_fwd(B, x, dt, dA_cumsum, seq_idx=seq_idx, states_in_fp32=True)
+    states = _chunk_state_fwd(B, x, dt, dA_cumsum, seq_idx=seq_idx, states_in_fp32=True)
 
     # 3. Compute the inter-chunk SSM recurrence; produces correct SSM states at chunk boundaries
     # (middle term of factorization of off-diag blocks; A terms)
@@ -162,7 +155,7 @@ def _mamba_chunk_scan_combined_fwd(
     # - this will ensure that states will be updated with the rightmost flushed seq_idx
     #   of the previous chunk. This implies that the first chunk of states is either 0
     #   or equal to init_states of the first example.
-    states, final_states = state_passing_fwd(
+    states, final_states = _state_passing_fwd(
         rearrange(states, "... p n -> ... (p n)"),
         dA_cumsum,
         initial_states=(
@@ -181,7 +174,7 @@ def _mamba_chunk_scan_combined_fwd(
     )
 
     # 4. Compute batched matrix multiply for C_j^T B_i terms
-    CB = bmm_chunk_fwd(C, B, chunk_size, seq_idx=seq_idx, output_dtype=torch.float32)
+    CB = _bmm_chunk_fwd(C, B, chunk_size, seq_idx=seq_idx, output_dtype=torch.float32)
 
     # 5. Scan and compute the diagonal blocks, taking into
     #    account past causal states.
@@ -193,7 +186,7 @@ def _mamba_chunk_scan_combined_fwd(
     # - in each (pseudo) chunk, we detect if the previous (pseudo) chunk had
     #   a seq_idx change, in which case we take states information from
     #   init_states.
-    out_x = chunk_scan_fwd(
+    out_x = _chunk_scan_fwd(
         CB,
         x,
         dt,
@@ -214,7 +207,7 @@ def _mamba_chunk_scan_combined_fwd(
         assert batch == 1, (
             "passing cu_seqlens to get the varlen states is only supported if batch dimension is 1"
         )
-        varlen_states = varlen_fwd(
+        varlen_states = chunk_state_varlen(
             B.squeeze(0),
             x.squeeze(0),
             dt.squeeze(0),
@@ -239,7 +232,6 @@ def _mamba_chunk_scan_combined_fwd(
                 initial_states,
                 track_seq_idx,
                 track_end_locs,
-                varlen_fwd=varlen_fwd,
             )
         return out_x, dt, dA_cumsum, states, final_states, varlen_states, track_states
 

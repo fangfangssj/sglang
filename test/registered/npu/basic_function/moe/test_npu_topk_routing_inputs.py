@@ -45,11 +45,15 @@ def _placement(num_layers=1):
 
 class TestNPURelu2(CustomTestCase):
     def test_preserves_expert_width(self):
+        from sgl_kernel_npu.operators import activation
+
         from sglang.srt.hardware_backend.npu.moe.activation import NPURelu2
 
         row = torch.tensor([-2, -1, 0, 1, 2, 3, 4], dtype=torch.bfloat16)
         hidden = row.repeat(2, 48).npu()
-        actual, scale = NPURelu2()._apply_activation(hidden)
+        with patch.object(activation, "relu2", wraps=activation.relu2) as relu2:
+            actual, scale = NPURelu2()._apply_activation(hidden)
+        relu2.assert_called_once_with(hidden)
         self.assertEqual(actual.shape, (2, 336))
         self.assertEqual(actual.dtype, hidden.dtype)
         self.assertIsNone(scale)
