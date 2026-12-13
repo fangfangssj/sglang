@@ -1,6 +1,7 @@
 """NPU routing coverage requiring the registered MoE operator API."""
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -44,6 +45,63 @@ def _placement(num_layers=1):
 
 
 class TestNPURelu2(CustomTestCase):
+    def test_runner_selects_relu2_for_each_transport(self):
+        from sglang.srt.hardware_backend.npu.moe.activation import NPURelu2
+        from sglang.srt.layers.moe.moe_runner import ascend
+        from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+
+        config = MoeRunnerConfig(
+            activation="relu2",
+            is_gated=False,
+            layer=SimpleNamespace(w13_kernel=object(), w2_kernel=object()),
+        )
+        for transport in ("none", "deepep", "ascend_ops"):
+            backend = SimpleNamespace(
+                is_deepep=lambda: transport == "deepep",
+                is_ascend_ops=lambda: transport == "ascend_ops",
+            )
+            with (
+                self.subTest(transport=transport),
+                patch.object(ascend, "get_moe_a2a_backend", return_value=backend),
+            ):
+                self.assertIsInstance(
+                    ascend.AscendRunnerCore(config).activation, NPURelu2
+                )
+
+    def test_nemotron_split_preserves_full_topk_weights(self):
+        from sglang.srt.layers.moe.topk import StandardTopKOutput
+        from sglang.srt.models import nemotron_h
+
+        hidden = torch.tensor([[2.0, -1.0]])
+        ids = torch.arange(22).reshape(1, 22)
+        weights = torch.arange(1, 23, dtype=torch.float32).reshape(1, 22)
+        weights = weights / weights.sum()
+        routing = StandardTopKOutput(weights, ids, torch.zeros(1, 512))
+        calls = []
+        generator = torch.Generator().manual_seed(42)
+        w1 = torch.randn(22, 2, 3, generator=generator)
+        w2 = torch.randn(22, 3, 2, generator=generator)
+
+        def experts(x, selected):
+            calls.append(selected.topk_ids.shape[-1])
+            expert_ids = selected.topk_ids[0]
+            intermediate = (
+                torch.einsum("bi,eih->beh", x, w1[expert_ids]).relu().square()
+            )
+            outputs = torch.einsum("beh,ehd->bed", intermediate, w2[expert_ids])
+            return (outputs * selected.topk_weights.unsqueeze(-1)).sum(dim=1)
+
+        expected = experts(hidden, routing)
+        calls.clear()
+        backend = SimpleNamespace(is_deepep=lambda: True, is_ascend_ops=lambda: False)
+        layer = SimpleNamespace(moe_a2a_backend=backend, experts=experts)
+        with patch.object(nemotron_h, "is_npu", return_value=True):
+            actual = nemotron_h.NemotronHMoE._forward_routed_experts(
+                layer, hidden, routing
+            )
+        self.assertEqual(calls, [16, 6])
+        torch.testing.assert_close(actual, expected)
+
     def test_preserves_expert_width(self):
         from sgl_kernel_npu.operators import activation
 

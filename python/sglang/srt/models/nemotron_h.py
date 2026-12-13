@@ -35,9 +35,7 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     Mamba2AttnBackend,
 )
 from sglang.srt.layers.attention.mamba.mamba import MambaMixer2
-from sglang.srt.layers.dp_attention import (
-    is_dp_attention_enabled,
-)
+from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
@@ -93,6 +91,7 @@ from sglang.srt.utils import (
     LazyValue,
     get_current_device_stream_fast,
     is_cuda,
+    is_npu,
     is_sm100_supported,
     is_sm120,
 )
@@ -382,6 +381,33 @@ class NemotronHMoE(nn.Module):
             return self._forward_core_shared_routed_overlap(hidden_states)
         return self._forward_core_normal(hidden_states)
 
+    def _forward_routed_experts(self, hidden_states, topk_output):
+        # Ascend A2A dispatch accepts at most 16 experts per token. The router
+        # weights are normalized across the full top-k before splitting, so
+        # summing the separately combined outputs preserves the routing math.
+        if (
+            is_npu()
+            and (
+                self.moe_a2a_backend.is_deepep() or self.moe_a2a_backend.is_ascend_ops()
+            )
+            and topk_output.topk_ids.shape[-1] > 16
+        ):
+            outputs = []
+            for start in range(0, topk_output.topk_ids.shape[-1], 16):
+                part = topk_output._replace(
+                    topk_ids=topk_output.topk_ids[:, start : start + 16].contiguous(),
+                    topk_weights=topk_output.topk_weights[
+                        :, start : start + 16
+                    ].contiguous(),
+                )
+                outputs.append(self.experts(hidden_states.clone(), part))
+            return (
+                torch.stack([output.float() for output in outputs])
+                .sum(0)
+                .to(hidden_states.dtype)
+            )
+        return self.experts(hidden_states, topk_output)
+
     def _forward_core_normal(
         self,
         hidden_states: torch.Tensor,
@@ -401,7 +427,7 @@ class NemotronHMoE(nn.Module):
         )
         if self.use_latent_moe:
             hidden_states = self._apply_fc1_latent_proj(hidden_states)
-        final_hidden_states = self.experts(hidden_states, topk_output)
+        final_hidden_states = self._forward_routed_experts(hidden_states, topk_output)
         return final_hidden_states, shared_output
 
     def _forward_core_shared_routed_overlap(
