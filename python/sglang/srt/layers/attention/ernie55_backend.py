@@ -50,6 +50,14 @@ from sglang.srt.model_executor.forward_context import (
     get_forward_context,
 )
 from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
+from sglang.srt.utils import is_npu
+
+if is_npu():
+    from sgl_kernel_npu.operators.attention import append_window_to_topk
+else:
+    from sglang.kernels.ops.attention.dsa.append_window_to_topk import (
+        append_window_to_topk,
+    )
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -183,10 +191,6 @@ class Ernie5_5MlaAttnBackend(DeepseekSparseAttnBackend):
     ) -> torch.Tensor:
         """Attention reads ``top-k plus the last window``; a bf16 cache here is
         a bf16 pool or prefill's dequantized copy, and takes the parent's kernel."""
-        from sglang.kernels.ops.attention.dsa.append_window_to_topk import (
-            append_window_to_topk,
-        )
-
         if q_all is None:
             assert q_parts is not None
             q_all = concat_mla_absorb_q_general(*q_parts)

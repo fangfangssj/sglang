@@ -166,7 +166,9 @@ def _ernie55_overrides(server_args: Any, hf_config: Any) -> dict:
         "attention_backend": "ernie55",
         "page_size": DSV4_PAGE_SIZE,
     }
-    if cfg.kv_cache_dtype == "auto":
+    if cfg.kv_cache_dtype == "auto" and cfg.device == "npu":
+        overrides["kv_cache_dtype"] = "bfloat16"
+    elif cfg.kv_cache_dtype == "auto":
         logger.warning(
             "ERNIE 5.5 Flash defaults --kv-cache-dtype to fp8_e4m3; "
             "pass --kv-cache-dtype bfloat16 to keep the latent cache in bf16."

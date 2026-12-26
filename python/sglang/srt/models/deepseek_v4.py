@@ -1472,6 +1472,7 @@ class MqaAttentionBase(nn.Module):
 
 
 class MQALayer(MqaAttentionBase):
+    gated_q_projection = False
     is_dsv41: bool = False
 
     def __init__(
@@ -2562,12 +2563,15 @@ class MQALayer(MqaAttentionBase):
                 kv = None
         elif _is_npu:
             q_lora = self.q_norm(q_lora)
-            q, _ = self.wq_b(q_lora)
-            q = q.view(-1, self.n_local_heads, self.head_dim)
-            # V4 normalizes each query head before RoPE; V4.1 (q_head_norm
-            # False) does not -- its only q norm is the q_lora one above.
-            if self.q_head_norm:
-                q = npu_norm_ops.rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
+            if self.gated_q_projection:
+                q = self._compute_q_b(q_lora, positions)
+            else:
+                q, _ = self.wq_b(q_lora)
+                q = q.view(-1, self.n_local_heads, self.head_dim)
+                # V4 normalizes each query head before RoPE; V4.1 (q_head_norm
+                # False) does not -- its only q norm is the q_lora one above.
+                if self.q_head_norm:
+                    q = npu_norm_ops.rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
 
             if qkv_a is not None:
                 kv = qkv_a[..., self.q_lora_rank :]
@@ -2578,9 +2582,10 @@ class MQALayer(MqaAttentionBase):
             cos4, sin4 = self._get_npu_rope_position_cache(
                 forward_batch, positions, q.dtype, inverse=False
             )
+            # Gated Q already includes RoPE. Rotate only the key in that case.
             Dsv4NpuRoPE.apply_rotary_mul_inplace(
-                q,
-                kv.unsqueeze(1),
+                kv.unsqueeze(1) if self.gated_q_projection else q,
+                None if self.gated_q_projection else kv.unsqueeze(1),
                 cos4,
                 sin4,
                 qk_nope_dim=self.qk_nope_head_dim,

@@ -28,9 +28,6 @@ from typing import Iterable, List, Optional, Tuple
 import torch
 from torch import nn
 
-from sglang.kernels.ops.activation.multimax import multimax
-from sglang.kernels.ops.attention.dsv4 import fused_rope_inplace
-from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.kernels.ops.speculative.dspark.dspark_draft_model import CommitKvProj
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.ernie55 import Ernie5_5_MoeConfig
@@ -67,12 +64,15 @@ from sglang.srt.models.ernie55 import (
     Ernie5_5WeightLoader,
     VhaPostMix,
     check_supported_deployment,
+    fused_sigmoid_mul,
+    multimax,
 )
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.speculative.dspark_components.dspark_config import (
     get_dspark_sample_from_anchor,
     parse_dspark_draft_config,
 )
+from sglang.srt.utils import is_npu
 
 
 class Ernie5_5DSparkAttention(Ernie5_5GatedQMixin, DSparkAttention):
@@ -149,13 +149,20 @@ class Ernie5_5DSparkAttention(Ernie5_5GatedQMixin, DSparkAttention):
             save_kv_cache=False,
         )
         o = o[:, : self.n_local_heads]
-        fused_rope_inplace(
-            o[..., -self.rope_head_dim :],
-            None,
-            self.freqs_cis,
-            positions=positions,
-            inverse=True,
-        )
+        if is_npu():
+            from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import draft_rope_
+
+            draft_rope_(o, positions, self.freqs_cis, self.rope_head_dim, inverse=True)
+        else:
+            from sglang.kernels.ops.attention.dsv4 import fused_rope_inplace
+
+            fused_rope_inplace(
+                o[..., -self.rope_head_dim :],
+                None,
+                self.freqs_cis,
+                positions=positions,
+                inverse=True,
+            )
         o = self.postmix(o).reshape(o.shape[0], self.n_local_groups, -1)
         o = _apply_wo_a_bf16_matmul(
             o,

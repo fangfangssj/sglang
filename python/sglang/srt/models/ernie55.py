@@ -32,14 +32,6 @@ from typing import Iterable, Optional, Tuple, Union
 import torch
 from torch import nn
 
-from sglang.kernels.ops.activation.multimax import multimax
-from sglang.kernels.ops.attention.dsv4 import fused_q_norm_rope, fused_rope_inplace
-from sglang.kernels.ops.attention.postmix_fp8_wo_a import postmix_fp8_wo_a_quant
-from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
-from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
-from sglang.kernels.ops.layernorm.mhc import mhc_post, mhc_pre
-from sglang.kernels.ops.layernorm.mhc_head import fused_hc_head
-from sglang.kernels.ops.moe.multi_router import multi_router_topk
 from sglang.srt.configs.ernie55 import (
     Ernie5_5_MoeConfig,
     check_mega_moe_situ_betas,
@@ -122,13 +114,35 @@ from sglang.srt.models.deepseek_v4 import (
     make_hc_mixing_params,
 )
 from sglang.srt.runtime_context import get_exec, get_model, get_parallel
-from sglang.srt.utils import BumpAllocator, is_cuda
+from sglang.srt.utils import BumpAllocator, is_cuda, is_npu
+
+if is_npu():
+    from sgl_kernel_npu.operators.activation import fused_sigmoid_mul, multimax
+    from sgl_kernel_npu.operators.hyper_conn import fused_hc_head, mhc_pre
+    from sgl_kernel_npu.operators.hyper_conn import mhc_post as npu_mhc_post
+    from sgl_kernel_npu.operators.moe import multi_router_topk
+    from sgl_kernel_npu.operators.rope import fused_q_norm_rope
+
+    def mhc_post(x, residual, post, comb):
+        return npu_mhc_post(residual, comb, x, post.squeeze(-1))
+
+    def linear_bf16_fp32(x, weight):
+        return torch.mm(x, weight.t(), out_dtype=torch.float32)
+
+else:
+    from sglang.kernels.ops.activation.multimax import multimax
+    from sglang.kernels.ops.attention.dsv4 import fused_q_norm_rope, fused_rope_inplace
+    from sglang.kernels.ops.attention.postmix_fp8_wo_a import postmix_fp8_wo_a_quant
+    from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+    from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
+    from sglang.kernels.ops.layernorm.mhc import mhc_post, mhc_pre
+    from sglang.kernels.ops.layernorm.mhc_head import fused_hc_head
+    from sglang.kernels.ops.moe.multi_router import multi_router_topk
 
 
 def check_supported_deployment(config: Ernie5_5_MoeConfig) -> None:
-    if not is_cuda():
-        # The HIP / NPU prepare paths call wq_b directly and skip the gate split.
-        raise ValueError("ERNIE 5.5 Flash is supported on CUDA only")
+    if not (is_cuda() or is_npu()):
+        raise ValueError("ERNIE 5.5 Flash requires CUDA or NPU")
     attn_tp = get_parallel().attn_tp_size
     # HCA heads split by output group and both halves of the merged [q_up | gate]
     # GEMM carry fp8 block scales, so each rank's share must be whole 128-row blocks.
@@ -166,7 +180,7 @@ def logits_rows(forward_batch: ForwardBatch) -> Optional[torch.Tensor]:
         or runs_sp(forward_batch.forward_mode, forward_batch.input_ids.shape[0])
         or _heads_are_split()
         or (forward_batch.attn_cp_metadata is not None and is_cp_active(forward_batch))
-        or torch.cuda.is_current_stream_capturing()
+        or (is_cuda() and torch.cuda.is_current_stream_capturing())
         or extend_reads_input_logprobs(forward_batch)
     ):
         return None
@@ -304,6 +318,8 @@ class Ernie5_5GatedQMixin:
 
 
 class Ernie5_5HcaAttention(Ernie5_5GatedQMixin, MQALayer):
+    gated_q_projection = True
+
     def __init__(
         self,
         config: Ernie5_5_MoeConfig,
@@ -324,7 +340,8 @@ class Ernie5_5HcaAttention(Ernie5_5GatedQMixin, MQALayer):
         # The mix fuses into the UE8M0 fp8 wo_a quant, but only from the folded
         # [H, H] matrix, which a split head axis has no rank-local form of.
         self._postmix_in_quant = (
-            envs.SGLANG_OPT_ERNIE5_5_FUSE_INEXACT.get()
+            is_cuda()
+            and envs.SGLANG_OPT_ERNIE5_5_FUSE_INEXACT.get()
             and self.wo_a_fp8
             and DEEPGEMM_SCALE_UE8M0
             and not self.postmix.sharded
@@ -956,7 +973,7 @@ class Ernie5_5Model(nn.Module):
         # the shared-expert overlap [0].
         self.alt_streams = (
             [torch.cuda.Stream() for _ in range(5)]
-            if envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
+            if is_cuda() and envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
             else None
         )
         # FlashIndexer gates only the target's MLA indexers; the MTP draft keeps all heads.
