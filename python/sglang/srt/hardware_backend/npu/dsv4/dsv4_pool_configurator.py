@@ -30,6 +30,22 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
             self._compressed_layout = (
                 NPUDSV4KVLayout.V41_CMP_FP4 if arch35 else NPUDSV4KVLayout.V41_BF16
             )
+        self._mla_bytes = 0
+        if cfg.mla_layer_ids:
+            hf = cfg.hf_config
+            count = sum(
+                kvc.layer_info.start_layer <= i < kvc.layer_info.end_layer
+                for i in cfg.mla_layer_ids
+            )
+            self._mla_bytes = (
+                2
+                * count
+                * (
+                    hf.hybrid_mla_kv_lora_rank
+                    + hf.hybrid_mla_qk_rope_head_dim
+                    + hf.index_head_dim
+                )
+            )
         self._draft_swa_layers = 0
         if (
             self._compressed_layout is NPUDSV4KVLayout.V41_BF16
@@ -63,6 +79,9 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
         c4_indexer_bytes = k * k_dtype.itemsize + scale * scale_dtype.itemsize
 
         super().__init__(kvc, row_bytes=(swa_kv_bytes, c4_indexer_bytes))
+
+    def _get_bytes_per_full_token(self) -> float:
+        return super()._get_bytes_per_full_token() + self._mla_bytes
 
     def _get_paged_kv_bytes_per_token(self, compress_ratio: int = 0) -> float:
         return self._npu_kv_row_bytes[compress_ratio]

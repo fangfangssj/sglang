@@ -166,8 +166,13 @@ def _ernie55_overrides(server_args: Any, hf_config: Any) -> dict:
         "attention_backend": "ernie55",
         "page_size": DSV4_PAGE_SIZE,
     }
-    if cfg.kv_cache_dtype == "auto" and cfg.device == "npu":
+    if cfg.device == "npu":
+        if cfg.kv_cache_dtype not in ("auto", "bfloat16"):
+            raise ValueError("ERNIE Ascend MLA requires a BF16 KV cache")
         overrides["kv_cache_dtype"] = "bfloat16"
+        overrides["page_size"] = 128
+        overrides["prefill_attention_backend"] = "ernie55"
+        overrides["decode_attention_backend"] = "ernie55"
     elif cfg.kv_cache_dtype == "auto":
         logger.warning(
             "ERNIE 5.5 Flash defaults --kv-cache-dtype to fp8_e4m3; "

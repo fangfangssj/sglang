@@ -118,8 +118,9 @@ from sglang.srt.utils import BumpAllocator, is_cuda, is_npu
 
 if is_npu():
     from sgl_kernel_npu.operators.activation import fused_sigmoid_mul, multimax
-    from sgl_kernel_npu.operators.hyper_conn import fused_hc_head, mhc_pre
+    from sgl_kernel_npu.operators.hyper_conn import fused_hc_head
     from sgl_kernel_npu.operators.hyper_conn import mhc_post as npu_mhc_post
+    from sgl_kernel_npu.operators.hyper_conn import mhc_pre
     from sgl_kernel_npu.operators.moe import multi_router_topk
     from sgl_kernel_npu.operators.rope import fused_q_norm_rope
 
@@ -461,6 +462,9 @@ class Ernie5_5MlaAttention(DeepseekV2AttentionMLA):
         return fused_sigmoid_mul(self.postmix(attn_out), gate, round_sigmoid=True)
 
     def forward(self, positions, hidden_states, forward_batch, zero_allocator):
+        # Idle DP ranks still join FFN collectives but have no MLA metadata.
+        if is_npu() and forward_batch.forward_mode.is_idle():
+            return torch.zeros_like(hidden_states)
         get_attn_tp_context().set_attn_inputs(
             AttentionInputs(hidden_states, forward_batch, self.prepare_qkv_latent)
         )

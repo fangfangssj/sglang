@@ -1235,6 +1235,11 @@ class DSANPUIndexerMixin:
                 metadata.sparse_kv_lim_plan = plan
                 return plan.source_ids
 
+            # ERNIE appends the trailing window after prefix selection.
+            window = getattr(attn_backend, "indexer_window", 0)
+            if window:
+                actual_seq_lengths_kv = (actual_seq_lengths_kv - window).clamp_min(0)
+
             if use_quant_indexer:
                 if query_scale is None:
                     query, query_scale = _quantize_npu_indexer_activation(

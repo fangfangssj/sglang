@@ -1883,6 +1883,20 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         torch.npu.synchronize()
 
 
+class ErnieMlaTokenToKVPool(NPUMLATokenToKVPool):
+    """Map sparse model layer IDs onto compact BF16 latent and index buffers."""
+
+    def __init__(self, *, layer_ids, **kwargs):
+        self._slots = {layer: i for i, layer in enumerate(layer_ids)}
+        super().__init__(layer_num=len(layer_ids), start_layer=layer_ids[0], **kwargs)
+
+    def _kv_local_offset(self, layer_id):
+        return self._slots[layer_id]
+
+    def _get_indexer_slot(self, layer_id):
+        return self._slots[layer_id]
+
+
 class NPUDSATokenToKVPool(NPUMLATokenToKVPool):
     """DSA full-attention leaf for hybrid-linear models (Kimi K3.1) on Ascend.
 

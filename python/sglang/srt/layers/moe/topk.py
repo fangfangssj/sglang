@@ -1034,7 +1034,10 @@ class TopK(BaseFusedOp):
                 num_token_non_padded, expert_location_dispatch_info
             )
         )
-        if dynamic_expert_bias is not None:
+        if (
+            dynamic_expert_bias is not None
+            or self.topk_config.custom_routing_function is not None
+        ):
             self.topk_config.torch_native = False
             return select_experts(
                 hidden_states=hidden_states,

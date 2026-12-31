@@ -312,6 +312,13 @@ def create_dsv4_backend(runner):
 
 @register_attention_backend("ernie55")
 def create_ernie55_backend(runner):
+    if _is_npu:
+        from sglang.srt.hardware_backend.npu.attention.ernie55_backend import (
+            ErnieAscendBackend,
+        )
+
+        return ErnieAscendBackend(runner)
+
     from sglang.srt.layers.attention.ernie55_backend import Ernie5_5AttnBackend
 
     return Ernie5_5AttnBackend(runner)

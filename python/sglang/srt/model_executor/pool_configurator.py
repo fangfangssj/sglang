@@ -2261,7 +2261,7 @@ def create_memory_pool_configurator(
     kvc: KVCacheConfigurator,
 ) -> MemoryPoolConfigurator:
     if uses_compressed_kv_attention(kvc.model_config.hf_config) and kvc.is_hybrid_swa:
-        if kvc.model_config.mla_layer_ids:
+        if kvc.model_config.mla_layer_ids and not _is_npu:
             from sglang.srt.mem_cache.ernie55_memory_pool import (
                 Ernie5_5PoolConfigurator,
             )

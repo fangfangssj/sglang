@@ -446,13 +446,15 @@ def forward_dsa_prepare_npu(
     dynamic_scale = None
     # Resolved here so the core can read the cached plan back.
     get_dsa_token_shard_plan(forward_batch)
+    has_sink = getattr(m, "learnable_sink_param", None) is not None
     # Prime the first packed prefix before QKV and indexer work is issued.
     if _dsa_dcp_extend_gathers_kv(forward_batch):
         metadata = forward_batch.attn_dcp_metadata
         if isinstance(metadata.extend_gather_plan, DcpPackedReadPlan):
             _dcp_gather_prefetcher_get().prime(m, metadata, metadata.extend_gather_plan)
     mla_preprocess_used = (
-        is_mla_preprocess_enabled()
+        not has_sink
+        and is_mla_preprocess_enabled()
         and not forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
     )
     partial, replicate = _dcp_q_mode(m, forward_batch)
@@ -592,7 +594,7 @@ def forward_dsa_prepare_npu(
 
     topk_indices = maybe_capture_indexer_topk(m.layer_id, topk_indices)
 
-    return (
+    state = (
         q_pe,
         k_pe,
         q_nope_out,
@@ -603,6 +605,9 @@ def forward_dsa_prepare_npu(
         positions,
         mla_preprocess_used,
     )
+    if has_sink:
+        return (*state, m.gate_proj(q_lora)[0])
+    return state
 
 
 def prepare_dcp_extend_metadata_npu(
@@ -924,6 +929,7 @@ def forward_dsa_core_npu(
             k_pe.contiguous(),
             save_kv_cache=not mla_preprocess_used,
             topk_indices=attn_topk_indices,
+            sinks=getattr(m, "learnable_sink_param", None),
         )
     else:
         if topk_indices is None or m.attn_mqa_for_dsa_token_shard is None:
@@ -997,7 +1003,10 @@ def forward_dsa_core_npu(
     attn_bmm_output = attn_output.reshape(-1, m.num_local_heads * m.v_head_dim)
 
     if gate is not None:
-        attn_bmm_output = m._apply_gated(attn_bmm_output, gate)
+        if getattr(m, "learnable_sink_param", None) is not None:
+            attn_bmm_output = m.apply_attention_output_gate(attn_bmm_output, gate)
+        else:
+            attn_bmm_output = m._apply_gated(attn_bmm_output, gate)
     output, _ = m.o_proj(attn_bmm_output)
     if not m.next_skip_topk:
         return output, None

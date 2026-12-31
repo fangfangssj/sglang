@@ -2031,7 +2031,7 @@ class KVCacheConfigurator:
         req_to_token_row_width: int,
         pre_alloc_size: int,
     ) -> ReqToTokenPool:
-        if _is_npu and is_deepseek_v4(self.model_config.hf_config):
+        if _is_npu and uses_compressed_kv_attention(self.model_config.hf_config):
             from sglang.srt.hardware_backend.npu.dsv4.dsv4_req_to_token_pool import (
                 DSV4NPUDecodeReqToTokenPool as DecodeReqToTokenPool,
             )
@@ -2098,7 +2098,7 @@ class KVCacheConfigurator:
         # DSV4 on NPU needs an extended ReqToTokenPool holding per-req
         # swa/c4/c128/c{4,128}_state tables; others stay on the stock one.
         req_to_token_pool_cls = ReqToTokenPool
-        if _is_npu and is_deepseek_v4(self.model_config.hf_config):
+        if _is_npu and uses_compressed_kv_attention(self.model_config.hf_config):
             from sglang.srt.hardware_backend.npu.dsv4.dsv4_req_to_token_pool import (
                 DSV4NPUReqToTokenPool,
             )
@@ -2538,6 +2538,36 @@ class KVCacheConfigurator:
             **kv_layout_kwargs,
             **layer_shard_kwargs,
         )
+        if _is_npu and self.model_config.mla_layer_ids:
+            from sglang.srt.hardware_backend.npu.memory_pool_npu import (
+                ErnieMlaTokenToKVPool,
+            )
+            from sglang.srt.mem_cache.ernie55_memory_pool import DSA_PAGE_SIZE
+
+            hf = self.model_config.hf_config
+            layers = [
+                i
+                for i in hf.mla_layer_ids
+                if self.layer_info.start_layer <= i < self.layer_info.end_layer
+            ]
+            # The full allocator reserves one extra model page, the leaf one DSA page.
+            token_to_kv_pool.mla_kv_pool = (
+                ErnieMlaTokenToKVPool(
+                    layer_ids=layers,
+                    size=full_max_total_num_tokens
+                    + self.pool_page_size
+                    - DSA_PAGE_SIZE,
+                    page_size=DSA_PAGE_SIZE,
+                    dtype=self.kv_cache_dtype,
+                    device=self.device,
+                    kv_lora_rank=hf.hybrid_mla_kv_lora_rank,
+                    qk_rope_head_dim=hf.hybrid_mla_qk_rope_head_dim,
+                    index_head_dim=hf.index_head_dim,
+                    enable_memory_saver=get_exec().features.enable_memory_saver,
+                )
+                if layers
+                else None
+            )
         if not self.is_draft_worker:
             # Fresh rows include beam slots and PD preallocation. Reused rows
             # retain their current history; retraction has its own replay reset.

@@ -89,9 +89,9 @@ from sglang.srt.configs.hybrid_arch import tracks_exact_state_depth
 from sglang.srt.configs.model_config import (
     ModelConfig,
     ModelImpl,
-    is_deepseek_v4,
     is_minimax_sparse,
     is_unlimited_ocr_v2,
+    uses_compressed_kv_attention,
 )
 from sglang.srt.configs.model_execution import (
     ModelRole,
@@ -951,7 +951,9 @@ class Scheduler(
     def maybe_init_hccl_dp_prewarm(self) -> None:
         if not (
             _is_npu
-            and is_deepseek_v4(self.tp_worker.model_runner.model_config.hf_config)
+            and uses_compressed_kv_attention(
+                self.tp_worker.model_runner.model_config.hf_config
+            )
         ):
             return
 
@@ -967,6 +969,12 @@ class Scheduler(
             device_module=tp_group.device_module,
         )
         logger.info("HCCL DP prewarm done: rank=%s", rank)
+        if parallel.pp_size > 1:
+            _prewarm_hccl_group(
+                device=tp_group.device,
+                group=parallel.pp_group.device_group,
+                device_module=tp_group.device_module,
+            )
         if self.server_args.hicache_storage_backend == "mooncake":
             from sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend import (
                 prewarm_dsv4_aicpu,
