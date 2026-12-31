@@ -42,12 +42,8 @@ class ErnieMlaAscendBackend(AttentionBackend):
             q_ends = torch.arange(
                 1, kv_lens.numel() + 1, dtype=torch.int32, device=kv_lens.device
             )
-        elif forward_batch.forward_mode.is_extend() and forward_batch.spec_info is None:
-            q_ends = forward_batch.extend_seq_lens.cumsum(0, dtype=torch.int32)
         else:
-            raise NotImplementedError(
-                "ERNIE Ascend MLA supports eager prefill and decode"
-            )
+            q_ends = forward_batch.extend_seq_lens.cumsum(0, dtype=torch.int32)
         page = self.token_to_kv_pool.page_size
         slots = self.req_to_token_pool.req_to_token[
             forward_batch.req_pool_indices, ::page
@@ -103,7 +99,7 @@ class ErnieMlaAscendBackend(AttentionBackend):
             block_table=meta.block_tables,
         )
 
-    forward_decode = forward_extend
+    forward_decode = forward_mixed = forward_extend
 
 
 class ErnieAscendBackend(DeepseekV4AscendAttnBackend):

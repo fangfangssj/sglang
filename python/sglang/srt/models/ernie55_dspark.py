@@ -72,7 +72,6 @@ from sglang.srt.speculative.dspark_components.dspark_config import (
     get_dspark_sample_from_anchor,
     parse_dspark_draft_config,
 )
-from sglang.srt.utils import is_npu
 
 
 class Ernie5_5DSparkAttention(Ernie5_5GatedQMixin, DSparkAttention):
@@ -149,20 +148,15 @@ class Ernie5_5DSparkAttention(Ernie5_5GatedQMixin, DSparkAttention):
             save_kv_cache=False,
         )
         o = o[:, : self.n_local_heads]
-        if is_npu():
-            from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import draft_rope_
+        from sglang.kernels.ops.attention.dsv4 import fused_rope_inplace
 
-            draft_rope_(o, positions, self.freqs_cis, self.rope_head_dim, inverse=True)
-        else:
-            from sglang.kernels.ops.attention.dsv4 import fused_rope_inplace
-
-            fused_rope_inplace(
-                o[..., -self.rope_head_dim :],
-                None,
-                self.freqs_cis,
-                positions=positions,
-                inverse=True,
-            )
+        fused_rope_inplace(
+            o[..., -self.rope_head_dim :],
+            None,
+            self.freqs_cis,
+            positions=positions,
+            inverse=True,
+        )
         o = self.postmix(o).reshape(o.shape[0], self.n_local_groups, -1)
         o = _apply_wo_a_bf16_matmul(
             o,

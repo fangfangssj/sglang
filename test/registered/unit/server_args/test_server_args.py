@@ -4398,6 +4398,35 @@ class TestCudaGraphPrefillMaxContextResolution(CustomTestCase):
                     finalize_cuda_graph_prefill_max_context(args)
 
 
+class TestErnieAscend(CustomTestCase):
+    def test_eager_attention(self):
+        from sglang.srt.configs.ernie55 import ERNIE5_5_MOE_ARCH
+
+        args = ServerArgs(
+            model_path="dummy", device="npu", cuda_graph_backend_decode="full"
+        )
+        args._model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=[ERNIE5_5_MOE_ARCH])
+        )
+        handle_cuda_graph_config(args)
+        graph = resolution_result(args, "cuda_graph_config")
+        self.assertEqual(graph.prefill.backend, Backend.DISABLED)
+        self.assertEqual(graph.decode.backend, Backend.DISABLED)
+
+    def test_unsupported_features(self):
+        from sglang.srt.arg_groups.model_overrides.ernie55 import _ernie55_overrides
+
+        for option in (
+            {"speculative_algorithm": "EAGLE"},
+            {"disaggregation_mode": "prefill"},
+            {"enable_hierarchical_cache": True},
+        ):
+            with self.subTest(option=option):
+                args = ServerArgs(model_path="dummy", device="npu", **option)
+                with self.assertRaisesRegex(ValueError, "ERNIE Ascend MLA"):
+                    _ernie55_overrides(args, None)
+
+
 class TestPipelineParallelPrefillCudaGraphPolicy(CustomTestCase):
     def test_pp_prefill_graph_is_opt_in(self):
         cases = (

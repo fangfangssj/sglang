@@ -169,6 +169,10 @@ def _ernie55_overrides(server_args: Any, hf_config: Any) -> dict:
     if cfg.device == "npu":
         if cfg.kv_cache_dtype not in ("auto", "bfloat16"):
             raise ValueError("ERNIE Ascend MLA requires a BF16 KV cache")
+        if cfg.speculative_algorithm:
+            raise ValueError("ERNIE Ascend MLA does not support speculative decoding")
+        if cfg.disaggregation_mode != "null" or cfg.enable_hierarchical_cache:
+            raise ValueError("ERNIE Ascend MLA does not support PD or HiCache")
         overrides["kv_cache_dtype"] = "bfloat16"
         overrides["page_size"] = 128
         overrides["prefill_attention_backend"] = "ernie55"

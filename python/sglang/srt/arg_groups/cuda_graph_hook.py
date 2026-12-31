@@ -94,6 +94,17 @@ def parse_cuda_graph_config(server_args: Any):
         for key, value in phase_config.items():
             _set(phase, key, value)
 
+    # The Ascend hybrid backend only refreshes its MLA page tables in eager mode.
+    if (
+        cfg.device == "npu"
+        and parse_connector_type(cfg.model_path) != ConnectorType.INSTANCE
+    ):
+        from sglang.srt.configs.model_config import is_ernie5_5
+
+        if is_ernie5_5(model_config_of(server_args).hf_config):
+            for phase in Phase.ALL:
+                _set(phase, "backend", Backend.DISABLED)
+
     declare_resolution(
         server_args,
         "_parse_cuda_graph_config",
